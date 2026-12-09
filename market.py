@@ -5,6 +5,7 @@ mention vs SPY, a holding-period curve, and a "follow the picks" portfolio over 
 """
 from pathlib import Path
 import os
+import numpy as np
 import pandas as pd
 
 DATA_DIR = Path(os.environ.get("FT_DATA_DIR", Path(__file__).parent / "data"))
@@ -22,6 +23,8 @@ HORIZONS = {
     "To latest close": None,
 }
 CURVE_DAYS = (63, 126, 189, 252)          # 3, 6, 9 and 12 months
+MIN_BETA_DAYS = 60                        # daily returns needed to estimate a beta
+CI_LEVEL = 0.95                           # confidence level for the intervals
 
 
 def load_trades(data_dir: Path = DATA_DIR) -> pd.DataFrame:
@@ -71,15 +74,64 @@ def price_table(prices: pd.DataFrame) -> pd.DataFrame:
     return prices.pivot_table(index="date", columns="ticker", values="close").sort_index()
 
 
+def betas(prices: pd.DataFrame) -> pd.Series:
+    """Beta of every ticker vs SPY: slope of the ticker's daily returns on SPY's daily returns
+    (same as Excel =SLOPE(ticker returns, SPY returns)), using every day both have a price.
+    Tickers with fewer than MIN_BETA_DAYS daily returns get NaN. SPY's own beta is 1."""
+    rets = price_table(prices).pct_change(fill_method=None)       # daily returns; NaN where a price is missing
+    spy = rets[BENCH]
+    out = {}
+    for t in rets.columns:
+        both = pd.concat([rets[t], spy], axis=1, keys=["x", "m"]).dropna()
+        out[t] = both["x"].cov(both["m"]) / both["m"].var() if len(both) >= MIN_BETA_DAYS else np.nan
+    return pd.Series(out, name="beta")
+
+
+def mean_ci(x, groups=None, level: float = CI_LEVEL) -> dict:
+    """Mean of x with a confidence interval and a two-sided p-value (is the mean different from 0?).
+    groups=None: classic t-interval that treats every value as independent.
+    groups given (e.g. the episode month): cluster-robust interval. Values in the same group share
+    the same market moves, so each group counts as one piece of evidence (t with groups - 1 df)."""
+    from scipy import stats
+    x = pd.Series(x, dtype=float).reset_index(drop=True)
+    keep = x.notna()
+    x = x[keep]
+    n = len(x)
+    nan = float("nan")
+    res = {"mean": float(x.mean()) if n else nan, "low": nan, "high": nan, "p_value": nan, "n": n, "groups": nan}
+    if groups is None:
+        if n < 2:
+            return res
+        se, df = x.std(ddof=1) / np.sqrt(n), n - 1
+    else:
+        g = pd.Series(groups).reset_index(drop=True)[keep]
+        G = g.nunique()
+        res["groups"] = G
+        if G < 2:
+            return res
+        resid_sums = (x - x.mean()).groupby(g.values).sum()
+        se, df = np.sqrt(G / (G - 1) * (resid_sums ** 2).sum()) / n, G - 1
+    if not se > 0:
+        return res
+    tcrit = stats.t.ppf(0.5 + level / 2, df)
+    res.update(low=float(x.mean() - tcrit * se), high=float(x.mean() + tcrit * se),
+               p_value=float(2 * stats.t.sf(abs(x.mean() / se), df)))
+    return res
+
+
 def mention_returns(trades: pd.DataFrame, prices: pd.DataFrame, horizon_days) -> pd.DataFrame:
     """TODO (ICE 14 Task 3, with Claude): one row per mention with mention_id, episode_date, guest, ticker,
     company, entry_date, exit_date, trading_days, return, spy_return, excess, pnl ($1,000 stake) and beat_spy.
     Entry = close on the episode date or the next trading day; exit = horizon_days trading days later,
     or the latest close when horizon_days is None. SPY over the same two dates is the benchmark.
-    Skip mentions whose holding period has not been reached yet or whose prices are missing."""
+    Skip mentions whose holding period has not been reached yet or whose prices are missing.
+    Risk adjustment (added): beta (from betas()), risk_adj_excess = return - beta x spy_return
+    (what the pick earned beyond what its market risk predicts) and beat_spy_risk_adj.
+    r.attrs["skipped"] counts the skipped mentions: too_recent and missing_price."""
     table = price_table(prices)                     # rows = trading days, columns = tickers
     days = table.index                              # the trading calendar (every row is one trading day)
     last_row = len(days) - 1
+    beta = betas(prices)                            # one beta per ticker (risk vs SPY)
     rows = []
     too_recent = 0                                  # holding period not reached yet
     missing_price = 0                               # no price on the entry or exit day (acquired, delisted, not in data)
@@ -105,6 +157,8 @@ def mention_returns(trades: pd.DataFrame, prices: pd.DataFrame, horizon_days) ->
 
         ret = table.at[exit_date, m.ticker] / table.at[entry_date, m.ticker] - 1
         spy_ret = table.at[exit_date, BENCH] / table.at[entry_date, BENCH] - 1
+        b = beta.get(m.ticker, np.nan)
+        risk_adj = ret - b * spy_ret                # return beyond what the pick's beta x SPY would predict
         rows.append({
             "mention_id": m.mention_id,
             "episode_date": m.episode_date,
@@ -119,10 +173,14 @@ def mention_returns(trades: pd.DataFrame, prices: pd.DataFrame, horizon_days) ->
             "excess": ret - spy_ret,
             "pnl": STAKE * ret,
             "beat_spy": bool(ret > spy_ret),
+            "beta": b,
+            "risk_adj_excess": risk_adj,
+            "beat_spy_risk_adj": bool(risk_adj > 0) if pd.notna(risk_adj) else np.nan,
         })
 
     columns = ["mention_id", "episode_date", "guest", "ticker", "company", "entry_date", "exit_date",
-               "trading_days", "return", "spy_return", "excess", "pnl", "beat_spy"]
+               "trading_days", "return", "spy_return", "excess", "pnl", "beat_spy",
+               "beta", "risk_adj_excess", "beat_spy_risk_adj"]
     r = pd.DataFrame(rows, columns=columns)
     r.attrs["skipped"] = {"too_recent": too_recent, "missing_price": missing_price}   # why mentions were left out
     return r
@@ -130,11 +188,19 @@ def mention_returns(trades: pd.DataFrame, prices: pd.DataFrame, horizon_days) ->
 
 def summary(r: pd.DataFrame) -> dict:
     """TODO (Task 3): dictionary with mentions, avg_return, avg_spy_return, avg_excess,
-    hit_rate (share that beat SPY) and pnl (sum). Handle an empty table."""
+    hit_rate (share that beat SPY) and pnl (sum). Handle an empty table.
+    Added: avg_beta, avg_risk_adj_excess, risk_adj_hit_rate, and 95% confidence intervals and p-values
+    for avg_excess and avg_risk_adj_excess, clustered by episode month (ci_groups = number of months)."""
     if r is None or len(r) == 0:
         nan = float("nan")
         return {"mentions": 0, "avg_return": nan, "avg_spy_return": nan, "avg_excess": nan,
-                "hit_rate": nan, "pnl": 0.0}
+                "hit_rate": nan, "pnl": 0.0,
+                "avg_beta": nan, "avg_risk_adj_excess": nan, "risk_adj_hit_rate": nan,
+                "excess_ci_low": nan, "excess_ci_high": nan, "excess_p_value": nan,
+                "risk_adj_ci_low": nan, "risk_adj_ci_high": nan, "risk_adj_p_value": nan, "ci_groups": nan}
+    month = r["episode_date"].dt.to_period("M")          # picks from the same month share market moves
+    ex = mean_ci(r["excess"], groups=month)
+    ra = mean_ci(r["risk_adj_excess"], groups=month)
     return {
         "mentions": int(len(r)),
         "avg_return": float(r["return"].mean()),
@@ -142,6 +208,12 @@ def summary(r: pd.DataFrame) -> dict:
         "avg_excess": float(r["excess"].mean()),
         "hit_rate": float(r["beat_spy"].mean()),
         "pnl": float(r["pnl"].sum()),
+        "avg_beta": float(r["beta"].mean()),
+        "avg_risk_adj_excess": float(r["risk_adj_excess"].mean()),
+        "risk_adj_hit_rate": float(r["beat_spy_risk_adj"].dropna().astype(float).mean()),
+        "excess_ci_low": ex["low"], "excess_ci_high": ex["high"], "excess_p_value": ex["p_value"],
+        "risk_adj_ci_low": ra["low"], "risk_adj_ci_high": ra["high"], "risk_adj_p_value": ra["p_value"],
+        "ci_groups": ex["groups"],
     }
 
 
@@ -168,11 +240,13 @@ def portfolio_curve(trades: pd.DataFrame, prices: pd.DataFrame) -> pd.DataFrame:
     """TODO (Task 4): 'follow the picks'. $1,000 invested in every mention at its entry close and never
     sold, vs the same dollars put into SPY on the same dates. One row per trading day from the first
     entry: date, invested, picks_value, spy_value. An entry needs a real price that day; a ticker that
-    stops trading later is carried at its last price."""
+    stops trading later is carried at its last price.
+    Added: spy_beta_value, each $1,000 growing by beta x SPY's return since entry (a risk-matched benchmark)."""
     table = price_table(prices)
     days = table.index
 
     # 1) Entry date and entry price for every mention (needs a real price on the entry day)
+    beta = betas(prices).fillna(1.0)                                # no beta (too little history): treat as 1
     buys = []
     for m in trades.itertuples(index=False):
         row = days.searchsorted(m.episode_date, side="left")
@@ -183,10 +257,11 @@ def portfolio_curve(trades: pd.DataFrame, prices: pd.DataFrame) -> pd.DataFrame:
             continue
         buys.append({"date": d, "ticker": m.ticker,
                      "shares": STAKE / table.at[d, m.ticker],        # shares of the pick bought with $1,000
-                     "spy_shares": STAKE / table.at[d, BENCH]})      # shares of SPY bought with the same $1,000
-    buys = pd.DataFrame(buys, columns=["date", "ticker", "shares", "spy_shares"])
+                     "spy_shares": STAKE / table.at[d, BENCH],       # shares of SPY bought with the same $1,000
+                     "beta": beta.get(m.ticker, 1.0)})
+    buys = pd.DataFrame(buys, columns=["date", "ticker", "shares", "spy_shares", "beta"])
     if buys.empty:
-        return pd.DataFrame(columns=["date", "invested", "picks_value", "spy_value"])
+        return pd.DataFrame(columns=["date", "invested", "picks_value", "spy_value", "spy_beta_value"])
 
     calendar = days[days >= buys["date"].min()]                      # one row per trading day from the first entry
 
@@ -198,9 +273,19 @@ def portfolio_curve(trades: pd.DataFrame, prices: pd.DataFrame) -> pd.DataFrame:
     picks_value = (held * px).sum(axis=1)
 
     # 3) Same dollars into SPY on the same dates
-    by_day = buys.groupby("date").agg(spy_shares=("spy_shares", "sum"), n=("ticker", "size")).reindex(calendar).fillna(0)
-    spy_value = by_day["spy_shares"].cumsum() * table.loc[calendar, BENCH].ffill()
+    # 4) Beta-matched SPY: each $1,000 earns beta x SPY's return since its entry day
+    #    value = 1,000 x (1 + beta x (SPY_today / SPY_entry - 1)) = 1,000 x (1 - beta) + (1,000 x beta / SPY_entry) x SPY_today
+    buys["beta_const"] = STAKE * (1 - buys["beta"])
+    buys["beta_spy_shares"] = buys["spy_shares"] * buys["beta"]
+    by_day = (buys.groupby("date")
+                  .agg(spy_shares=("spy_shares", "sum"), beta_const=("beta_const", "sum"),
+                       beta_spy_shares=("beta_spy_shares", "sum"), n=("ticker", "size"))
+                  .reindex(calendar).fillna(0))
+    spy_px = table.loc[calendar, BENCH].ffill()
+    spy_value = by_day["spy_shares"].cumsum() * spy_px
+    spy_beta_value = by_day["beta_const"].cumsum() + by_day["beta_spy_shares"].cumsum() * spy_px
     invested = by_day["n"].cumsum() * STAKE
 
     return pd.DataFrame({"date": calendar, "invested": invested.values,
-                         "picks_value": picks_value.values, "spy_value": spy_value.values})
+                         "picks_value": picks_value.values, "spy_value": spy_value.values,
+                         "spy_beta_value": spy_beta_value.values})
